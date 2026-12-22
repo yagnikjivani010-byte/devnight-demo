@@ -8,3 +8,5 @@ runs/*.json
 runs/*.log
 
 runs/
+
+coverage/
