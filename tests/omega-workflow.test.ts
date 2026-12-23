@@ -1,6 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -12,7 +12,7 @@ import {
   EchoModelProvider,
   FileWorkflowRunStore,
 } from "@future-agi/omega-core";
-import { resumeTriage, runTriage, runTriageToCheckpoint, type DevNightConfig } from "../src/workflow.js";
+import { resumeTriage, retryCheckpointLockRename, runTriage, runTriageToCheckpoint, type DevNightConfig } from "../src/workflow.js";
 
 const temporaryDirectories: string[] = [];
 const originalOmegaHome = process.env.OMEGA_HOME;
@@ -88,6 +88,60 @@ describe("Omega checkpoint integration", () => {
     expect(resumed.steps.find((step) => step.nodeId === "report")?.status).toBe("succeeded");
     const savedContinuation = await store.get(resumed.id);
     expect(savedContinuation?.status).toBe("succeeded");
+  });
+
+  it("retries only a Windows checkpoint-lock rename EPERM and preserves operation results", async () => {
+    const workflowFile = join("relative-checkpoints", "workflow-checkpoints.json");
+    const lockPath = `${resolve(workflowFile)}.lock`;
+    let attempts = 0;
+    const result = await retryCheckpointLockRename(async () => {
+      attempts += 1;
+      if (attempts < 3) {
+        const error = new Error(`EPERM: operation not permitted, rename '${lockPath}.32736.token.stage' -> '${lockPath}'`) as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
+      }
+      return "checkpoint-written";
+    }, workflowFile);
+
+    expect(result).toBe("checkpoint-written");
+    expect(attempts).toBe(3);
+    await expect(retryCheckpointLockRename(async () => {
+      const error = new Error(`EPERM: rename '${workflowFile}.tmp' -> '${workflowFile}'`) as NodeJS.ErrnoException;
+      error.code = "EPERM";
+      throw error;
+    }, workflowFile)).rejects.toMatchObject({ code: "EPERM" });
+  });
+
+  it("runs repeated checkpoint writes and leaves no lock or staging directory behind", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "devnight-checkpoint-repeat-test-"));
+    temporaryDirectories.push(directory);
+    process.env.OMEGA_HOME = directory;
+    process.env.OMEGA_STORE_KEY = randomBytes(32).toString("base64");
+    const workflowFile = join(directory, "workflow-runs.json");
+    const config: DevNightConfig = {
+      owner: "demo",
+      repo: "sample-issues",
+      token: "",
+      model: "devnight-mock",
+      mockMode: true,
+      workflowFile,
+      runsDir: join(directory, "runs"),
+      reportsDir: join(directory, "reports"),
+      maxAttempts: 2,
+    };
+
+    const first = await runTriage(config, new Date("2026-03-01T01:00:00.000Z"), { executionId: "repeat-first" });
+    const second = await runTriage(config, new Date("2026-03-01T01:01:00.000Z"), { executionId: "repeat-second" });
+    const entries = await (await import("node:fs/promises")).readdir(directory);
+
+    expect(first.run.id).not.toBe(second.run.id);
+    expect(first.reportPath).not.toBe(second.reportPath);
+    expect(entries).toContain("workflow-runs.json");
+    expect(entries.some((entry) => entry.startsWith("workflow-runs.json.lock"))).toBe(false);
+    const savedRuns = await new FileWorkflowRunStore(workflowFile).list();
+    expect(savedRuns.map((run) => run.id)).toEqual(expect.arrayContaining([first.run.id, second.run.id]));
+    expect(savedRuns.every((run) => run.run.checkpoints.length > 0)).toBe(true);
   });
 
   it("runs a workflow with the installed Omega runtime and persists its checkpoint", async () => {

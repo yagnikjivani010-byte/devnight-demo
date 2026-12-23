@@ -94,11 +94,31 @@ npm run dev -- demo-resume <saved-run-id>
 
 The resume command loads that exact saved run, continues from the checkpoint, and reports the completed step list. The automated recovery test verifies that scanner and triage each appear only once in the resumed step history and that the `report` step succeeds. Repeating `demo-crash` adds another run; it does not delete prior demo runs.
 
+## Six-hour soak test
+
+Soak runs execute independent DevNight workflows sequentially until the configured wall duration expires. The default is six hours; a finite positive duration in hours can be supplied:
+
+```text
+npm run dev -- soak 0.05
+npm run dev -- soak
+```
+
+The first command runs for three minutes; the second runs for six hours. Do not start the six-hour command unless you intend to leave it running. `MOCK_MODE` remains on by default, so mock soak runs use deterministic sample issues and make no GitHub/model requests. Live mode requires the same GitHub and model setup as a normal live run.
+
+Each soak gets a new, exclusive directory under `runs/soak/soak-<id>/`. Every iteration receives its own UUID-based ID, Omega checkpoint file, JSONL execution log, and Markdown report under `iterations/<iteration-id>/`; paths are never reused and reports are created exclusively rather than overwritten. The supervisor log and `summary.json` are stored at the soak directory root. Existing runs and recovery-demo data are not deleted.
+
+At startup the console prints the soak ID, supervisor JSONL path, and final summary path, so you can monitor immediately. Follow the supervisor JSONL file and per-iteration `*.jsonl` files in that directory; inspect each iteration's report and checkpoint file as needed. At completion it prints the final counts and summary path. The final JSON includes mode, configured and actual duration, timestamps, iteration totals, and each iteration's start/end/duration/status/error and output paths.
+
+Press **Ctrl+C** or send **SIGTERM** to request a graceful stop. DevNight lets the current workflow iteration finish where possible, schedules no new iteration, then attempts to write the final summary. Per-iteration retries remain bounded by the existing Omega setting; the soak loop itself makes one workflow attempt per iteration and continues after failures at a one-second minimum interval (no tight retry loop).
+
+Mock results are synthetic and deterministic: they do not measure model-provider behavior, real GitHub API reliability, or live-model cost/performance. A mock soak tests local workflow/checkpoint/report/log stability only.
+
 ## Tests and type checking
 
 ```text
-npm test
-npm run typecheck
+npm.cmd test
+npm.cmd run typecheck
+npm.cmd run test:coverage
 ```
 
 Tests cover category/priority validation, confidence and human-review behavior, duplicate/missing recommendation cases, verifier rejection, report contents/timestamps, Omega checkpoint persistence, and a controlled mock-mode crash recovery that proves scanner/triage are not repeated and the report step completes. The deterministic mock run does not need credentials; live mode requires its configured GitHub and model credentials.

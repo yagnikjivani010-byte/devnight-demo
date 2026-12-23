@@ -12,7 +12,7 @@ import {
   type WorkflowRunRecord,
 } from "@future-agi/omega-core";
 import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { Issue, Recommendation } from "./domain.js";
 import {
   buildMarkdownReport,
@@ -26,6 +26,45 @@ import { createGitHubClient, type GitHubRepository } from "./github.js";
 import { createRunLogger } from "./run-logger.js";
 import { writeFile } from "node:fs/promises";
 import { createMockProvider, MOCK_ISSUES } from "./mock.js";
+
+const CHECKPOINT_LOCK_RETRY_LIMIT = 5;
+
+function isCheckpointLockRenameError(error: unknown, workflowFile: string): boolean {
+  if (!(error instanceof Error) || !("code" in error) || error.code !== "EPERM") return false;
+  const lockPath = `${resolve(workflowFile)}.lock`;
+  return error.message.includes("rename")
+    && error.message.includes(`${lockPath}.`)
+    && error.message.includes(".stage")
+    && error.message.includes(`' -> '${lockPath}'`);
+}
+
+export async function retryCheckpointLockRename<T>(operation: () => Promise<T>, workflowFile: string): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isCheckpointLockRenameError(error, workflowFile) || attempt >= CHECKPOINT_LOCK_RETRY_LIMIT) throw error;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 20));
+    }
+  }
+}
+
+class WindowsSafeWorkflowRunStore extends FileWorkflowRunStore {
+  override save(...args: Parameters<FileWorkflowRunStore["save"]>): ReturnType<FileWorkflowRunStore["save"]> {
+    return retryCheckpointLockRename(() => super.save(...args), this.workflowFilePath);
+  }
+
+  override appendCheckpoint(...args: Parameters<FileWorkflowRunStore["appendCheckpoint"]>): ReturnType<FileWorkflowRunStore["appendCheckpoint"]> {
+    return retryCheckpointLockRename(() => super.appendCheckpoint(...args), this.workflowFilePath);
+  }
+
+  private readonly workflowFilePath: string;
+
+  constructor(filePath: string) {
+    super(filePath);
+    this.workflowFilePath = filePath;
+  }
+}
 
 const SCANNER_INSTRUCTIONS = `You are the Issue Scanner Agent. Call fetch_open_issues exactly once, then return ONLY JSON in this shape: {"issues":[{"number":1,"title":"...","body":"...","labels":["..."],"url":"https://..."}]}. Do not omit issues or invent data.`;
 const TRIAGE_INSTRUCTIONS = `You are the Triage Agent. Read the issue list in the preceding workflow step. For every issue return ONLY JSON: {"recommendations":[{"issueNumber":1,"category":"Bug|Feature|Documentation|Question","priority":"Critical|High|Medium|Low","explanation":"Specific evidence-based reason","confidence":0.0}]}. Confidence must be 0 to 1. Use a low confidence when ambiguous. Never claim facts absent from issue text.`;
@@ -87,15 +126,19 @@ function createWorkflow(config: DevNightConfig) {
     providers: [config.mockMode ? createMockProvider() : createProviderFromModel(config.model)],
     agents: [scanner, triage, verifier, reporter],
   });
-  const store = new FileWorkflowRunStore(config.workflowFile);
+  const store = new WindowsSafeWorkflowRunStore(config.workflowFile);
   const checkpointer = createWorkflowCheckpointer({ store, durability: "sync", maxCheckpoints: Infinity });
   return { workflow, app, store, checkpointer };
 }
 
-export async function runTriage(config: DevNightConfig, at = new Date()): Promise<DevNightResult> {
+export async function runTriage(
+  config: DevNightConfig,
+  at = new Date(),
+  outputOptions: { executionId?: string; reportPath?: string } = {},
+): Promise<DevNightResult> {
   await mkdir(config.runsDir, { recursive: true });
   await mkdir(config.reportsDir, { recursive: true });
-  const logger = await createRunLogger(config.runsDir);
+  const logger = await createRunLogger(config.runsDir, outputOptions.executionId);
   const { workflow, app, store, checkpointer } = createWorkflow(config);
   await logger.log("started", { repository: `${config.owner}/${config.repo}`, workflowId: "devnight-issue-triage", mode: config.mockMode ? "mock" : "live" });
   try {
@@ -110,12 +153,12 @@ export async function runTriage(config: DevNightConfig, at = new Date()): Promis
     const recommendations = parseTriageFromAgent(findStepOutput(run, "triage"), issues);
     const verified = parseVerificationFromAgent(findStepOutput(run, "verification"), recommendations);
     const pending = pendingReviewEntries(issues, verified);
-    const reportPath = `${config.reportsDir}/${reportFilename(at)}`;
+    const reportPath = outputOptions.reportPath ?? `${config.reportsDir}/${reportFilename(at)}`;
     const report = buildMarkdownReport(`${config.owner}/${config.repo}`, at, issues.map((issue) => ({
       issue,
       recommendation: verified.find((item) => item.issueNumber === issue.number)!,
     })), pending, config.mockMode ? "mock" : "live");
-    await writeFile(reportPath, report, "utf8");
+    await writeFile(reportPath, report, { encoding: "utf8", flag: "wx" });
     await logger.log("report-written", { reportPath, processed: issues.length, pendingReview: pending.length });
     await logger.log("completed", { workflowRunId: run.id, reportPath });
     const record = await store.get(run.id);
